@@ -71,7 +71,7 @@ timestamps, sizes, and symlink targets:
 - **Resumability**: Transfers interrupted mid-flight resume by querying the
   store, never re-transmitting already committed chunks.
 - **Transport (`socket_transport.h`)**: Stream socket transport interface; on
-  Windows, `brocas::brocas` automatically links `ws2_32` privately.
+  Windows, `brocas::brocas` automatically links `ws2_32` publicly (`PUBLIC`).
 
 ## Platforms & Dependency Layouts
 
@@ -81,11 +81,14 @@ timestamps, sizes, and symlink targets:
 | **Linux** | GCC 12+, Clang 15+ | SSE2, SSE4.1, AVX2, AVX-512 runtime dispatch | x86-64, aarch64 (NEON) |
 | **macOS** | Apple Clang (Xcode 14+) | ARM NEON; x86-64 SSE/AVX | arm64, x86-64 |
 
-Consumers can locate `brocas` via:
-1. **Sibling checkout (development default)**: clone next to the consumer at
-   `../brocas`.
-2. **Submodule layout (isolated / CI builds)**: add under `third_party/brocas`
-   and clone with `--recursive`.
+There are no git submodules. Consumers resolve `brocas` via `add_subdirectory()` (or `bro_dependency(brocas GITHUB wlejon/brocas)` in Bro projects, which uses an existing target, a sibling checkout at `../brocas`, or `main` fetched from GitHub at configure time).
+
+### CMake options
+
+| Option | Default | Purpose |
+|--------|---------|---------|
+| `BROCAS_BUILD_TESTS` | `ON` top-level / `OFF` embedded | Build the ctest suite |
+| `BROCAS_COVERAGE` | `OFF` | Instrument top-level GCC/Clang builds for gcov coverage |
 
 ## Test Suite
 
@@ -105,6 +108,7 @@ Release builds without assertions in library code:
   permissions, timestamps, symlinks), and manifest diffs.
 - **`test_sync`**: Runs end-to-end wire sync, confirms only missing chunks are
   sent, simulates ~50% wire drops, and verifies seamless resumption.
+- **`test_sync_process`**: Exercises cross-process socket sync over real TCP/loopback streams.
 - **`test_fuzz`**: Fuzzes manifest parsers and the binary framing state machine
   with truncated, corrupted, malformed, and random byte streams.
 

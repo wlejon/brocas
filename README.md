@@ -73,7 +73,7 @@ add_subdirectory(path/to/brocas)
 target_link_libraries(your_target PRIVATE brocas::brocas)
 ```
 
-On Windows, `brocas::brocas` automatically links `ws2_32` privately for socket
+On Windows, `brocas::brocas` automatically links `ws2_32` publicly (`PUBLIC`) for socket
 transport.
 
 ## Documentation
