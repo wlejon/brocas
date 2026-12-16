@@ -1,7 +1,9 @@
 #include "test_harness.h"
+#include <brocas/fastcdc.h>
 #include <brocas/manifest.h>
 #include <brocas/protocol.h>
 
+#include <limits>
 #include <random>
 #include <vector>
 
@@ -153,6 +155,25 @@ void test_fuzz_messages() {
         (void)ChunkDataMsg::deserialize(bytes);
         (void)CompleteMsg::deserialize(bytes);
         (void)ErrorMsg::deserialize(bytes);
+    }
+
+    // Extreme counts in HaveQuery/WantChunks must fail without overflow/allocation.
+    std::vector<uint8_t> huge_count = {0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x02, 0x03, 0x04};
+    TEST_CHECK_FALSE(HaveQueryMsg::deserialize(huge_count).has_value());
+    TEST_CHECK_FALSE(WantChunksMsg::deserialize(huge_count).has_value());
+    TEST_CHECK_FALSE(HaveResponseMsg::deserialize(huge_count).has_value());
+
+    // Extreme FastCDCChunker options (UINT32_MAX) and null callback must not overflow or crash.
+    {
+        ChunkOptions extreme;
+        extreme.min_size = std::numeric_limits<uint32_t>::max();
+        extreme.avg_size = std::numeric_limits<uint32_t>::max();
+        extreme.max_size = std::numeric_limits<uint32_t>::max();
+        extreme.normalization = std::numeric_limits<uint32_t>::max();
+        FastCDCChunker chunker(extreme);
+        uint8_t sample[128]{};
+        chunker.update(sample, sizeof(sample), nullptr);
+        chunker.finalize(nullptr);
     }
 }
 

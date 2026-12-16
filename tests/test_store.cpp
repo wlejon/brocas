@@ -1,8 +1,12 @@
 #include "test_harness.h"
 #include <brocas/manifest.h>
 #include <brocas/store.h>
+#include <brocas/sync.h>
 
+#include <atomic>
 #include <fstream>
+#include <thread>
+#include <vector>
 
 using namespace bro::cas;
 using namespace bro::cas::test;
@@ -60,6 +64,24 @@ void test_store_integrity_check() {
     // Now reading chunk must detect corruption and return nullopt
     auto corrupt_read = store.read_chunk(h);
     TEST_CHECK_FALSE(corrupt_read.has_value());
+
+    // Re-putting the valid payload must heal the corrupted blob on disk!
+    Hash256 healed = store.put_chunk(payload.data(), payload.size());
+    TEST_CHECK_EQ(healed, h);
+    auto healed_read = store.read_chunk(h);
+    TEST_CHECK_TRUE(healed_read.has_value());
+    TEST_CHECK_EQ(std::string(healed_read->begin(), healed_read->end()), payload);
+
+    // Truncate blob to 5 bytes -> must fail read and heal on re-put.
+    {
+        std::ofstream f(path, std::ios::binary | std::ios::trunc);
+        f.write("short", 5);
+    }
+    TEST_CHECK_FALSE(store.read_chunk(h).has_value());
+    TEST_CHECK_TRUE(store.write_chunk(h, payload.data(), payload.size()));
+    auto restored = store.read_chunk(h);
+    TEST_CHECK_TRUE(restored.has_value());
+    TEST_CHECK_EQ(std::string(restored->begin(), restored->end()), payload);
 }
 
 void test_store_roots_and_gc() {
@@ -141,10 +163,98 @@ void test_store_roots_and_gc() {
     TEST_CHECK_FALSE(store.has_chunk(man_hash));
 }
 
+void test_store_concurrent_read_write_gc() {
+    ScopedTempDir temp("test_store_concurrent");
+    Store store(temp.path());
+
+    // Pin a stable root whose chunks must survive concurrent GC and writers.
+    std::string pinned_payload = "pinned-chunk-survives-gc";
+    Hash256 pinned_hash = store.put_chunk(pinned_payload.data(), pinned_payload.size());
+    Manifest root_man;
+    FileEntry fe;
+    fe.name = "pinned.bin";
+    fe.kind = EntryKind::Regular;
+    fe.size = pinned_payload.size();
+    fe.hash = pinned_hash;
+    fe.mtime = UINT64_MAX; // Also verify extreme mtime does not trigger UB on checkout
+    root_man.add_entry(fe);
+    auto man_bytes = root_man.serialize();
+    Hash256 root_hash = store.put_chunk(man_bytes);
+    TEST_CHECK_TRUE(store.register_root("pinned", root_hash));
+
+    std::atomic<bool> stop{false};
+    std::vector<std::thread> threads;
+
+    // 2 writer threads putting unique & shared chunks and re-registering root atomically.
+    for (int w = 0; w < 2; ++w) {
+        threads.emplace_back([&, w] {
+            for (int i = 0; i < 40; ++i) {
+                std::string data = "worker-" + std::to_string(w) + "-item-" + std::to_string(i);
+                Hash256 h = store.put_chunk(data.data(), data.size());
+                auto back = store.read_chunk(h);
+                if (back) {
+                    TEST_CHECK_EQ(std::string(back->begin(), back->end()), data);
+                }
+                TEST_CHECK_TRUE(store.register_root("pinned", root_hash));
+            }
+        });
+    }
+
+    // 1 reader thread continuously verifying the pinned root and chunk.
+    threads.emplace_back([&] {
+        while (!stop.load(std::memory_order_relaxed)) {
+            auto r = store.get_root("pinned");
+            TEST_CHECK_TRUE(r.has_value());
+            if (r) TEST_CHECK_EQ(*r, root_hash);
+            auto d = store.read_chunk(pinned_hash);
+            TEST_CHECK_TRUE(d.has_value());
+        }
+    });
+
+    // 1 GC thread repeatedly sweeping unreachable chunks while writers and readers run.
+    threads.emplace_back([&] {
+        for (int i = 0; i < 8; ++i) {
+            (void)store.collect_garbage();
+        }
+    });
+
+    threads[0].join();
+    threads[1].join();
+    threads[3].join();
+    stop.store(true, std::memory_order_relaxed);
+    threads[2].join();
+
+    // Pinned root and chunk must remain intact and checkout cleanly even with extreme mtime.
+    TEST_CHECK_TRUE(store.read_chunk(pinned_hash).has_value());
+    ScopedTempDir out_dir("test_store_concurrent_checkout");
+    auto cs = checkout_directory(store, root_hash, out_dir.path());
+    TEST_CHECK_TRUE(cs.ok);
+    TEST_CHECK_EQ(cs.files_created, 1U);
+
+    // Concurrent MemoryTransport::close() vs send_frame()/recv_frame()/is_connected() under TSan.
+    for (int iter = 0; iter < 16; ++iter) {
+        auto [a, b] = MemoryTransport::create_pair();
+        std::thread receiver([&] {
+            while (b->is_connected()) {
+                auto f = b->recv_frame();
+                if (!f) break;
+            }
+        });
+        std::thread closer([&] {
+            a->close();
+            b->close();
+        });
+        (void)a->send_frame(Frame{MessageType::Complete, {}});
+        closer.join();
+        receiver.join();
+    }
+}
+
 int main() {
     test_store_basic();
     test_store_integrity_check();
     test_store_roots_and_gc();
+    test_store_concurrent_read_write_gc();
     std::cout << "All store tests passed!" << std::endl;
     return 0;
 }

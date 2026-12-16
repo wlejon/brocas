@@ -5,6 +5,7 @@
 #include <brocas/protocol.h>
 #include <brocas/store.h>
 
+#include <atomic>
 #include <condition_variable>
 #include <cstdint>
 #include <memory>
@@ -57,7 +58,7 @@ private:
 
     std::shared_ptr<Channel> outgoing_;
     std::shared_ptr<Channel> incoming_;
-    bool closed_ = false;
+    std::atomic<bool> closed_{false};
 
     MemoryTransport(std::shared_ptr<Channel> out, std::shared_ptr<Channel> in);
 };

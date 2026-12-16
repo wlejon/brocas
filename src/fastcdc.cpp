@@ -5,6 +5,7 @@
 #include <cmath>
 #include <fstream>
 #include <istream>
+#include <limits>
 
 namespace bro::cas {
 
@@ -116,20 +117,24 @@ uint32_t logarithm2(uint32_t val) {
 
 FastCDCChunker::FastCDCChunker(ChunkOptions options)
     : options_(options) {
+    constexpr uint32_t kMaxSafeChunk = 64u * 1024u * 1024u;
     if (options_.min_size == 0) options_.min_size = 64;
+    if (options_.min_size > kMaxSafeChunk - 2) options_.min_size = kMaxSafeChunk - 2;
     if (options_.avg_size <= options_.min_size) options_.avg_size = options_.min_size + 1;
+    if (options_.avg_size > kMaxSafeChunk - 1) options_.avg_size = kMaxSafeChunk - 1;
     if (options_.max_size <= options_.avg_size) options_.max_size = options_.avg_size + 1;
+    if (options_.max_size > kMaxSafeChunk) options_.max_size = kMaxSafeChunk;
 
-    uint32_t bits = logarithm2(options_.avg_size);
-    uint32_t norm = options_.normalization;
+    size_t bits = logarithm2(options_.avg_size);
+    size_t norm = options_.normalization;
 
-    size_t idx_s = std::clamp<size_t>(static_cast<size_t>(bits) + norm, 6, 25);
+    size_t idx_s = std::clamp<size_t>(bits + std::min<size_t>(norm, 25), 6, 25);
     size_t idx_l = std::clamp<size_t>((bits >= norm + 6) ? (bits - norm) : 6, 6, 25);
 
     mask_s_ = kFastCDCMasks[idx_s];
     mask_l_ = kFastCDCMasks[idx_l];
 
-    pending_bytes_.reserve(options_.max_size * 2);
+    pending_bytes_.reserve(std::min<size_t>(static_cast<size_t>(options_.max_size) * 2, 16u * 1024u * 1024u));
 }
 
 void FastCDCChunker::reset() {
@@ -200,7 +205,9 @@ void FastCDCChunker::update(const void* data, size_t size,
         info.size = static_cast<uint32_t>(chunk_len);
         info.gear_hash = cut_fp;
 
-        on_chunk(info, std::span<const uint8_t>(chunk_data, chunk_len));
+        if (on_chunk) {
+            on_chunk(info, std::span<const uint8_t>(chunk_data, chunk_len));
+        }
 
         total_offset_ += chunk_len;
         chunk_start = cut_pos;
@@ -222,7 +229,9 @@ void FastCDCChunker::finalize(const std::function<void(const ChunkInfo&, std::sp
         info.size = static_cast<uint32_t>(rem);
         info.gear_hash = 0;
 
-        on_chunk(info, std::span<const uint8_t>(pending_bytes_.data(), rem));
+        if (on_chunk) {
+            on_chunk(info, std::span<const uint8_t>(pending_bytes_.data(), rem));
+        }
 
         total_offset_ += rem;
         pending_bytes_.clear();

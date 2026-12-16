@@ -15,8 +15,11 @@ namespace {
 
 void restore_file_mtime(const std::filesystem::path& p, uint64_t unix_secs) {
     if (unix_secs == 0) return;
+    // Clamp extreme/corrupt timestamps before signed duration arithmetic to prevent UB.
+    constexpr uint64_t kMaxSafeUnixSecs = 4102444800ULL; // 2100-01-01T00:00:00Z
+    if (unix_secs > kMaxSafeUnixSecs) unix_secs = kMaxSafeUnixSecs;
     std::error_code ec;
-    auto sys_tp = std::chrono::system_clock::time_point(std::chrono::seconds(unix_secs));
+    auto sys_tp = std::chrono::system_clock::time_point(std::chrono::seconds(static_cast<int64_t>(unix_secs)));
     auto now_sys = std::chrono::system_clock::now();
     auto diff = sys_tp - now_sys;
     auto file_tp = std::filesystem::file_time_type::clock::now() +
@@ -79,6 +82,7 @@ bool write_file_nofollow(const std::filesystem::path& dest,
         size_t written = 0;
         while (written < part.size()) {
             ssize_t n = ::write(fd, part.data() + written, part.size() - written);
+            if (n < 0 && errno == EINTR) continue;
             if (n <= 0) {
                 ::close(fd);
                 std::error_code ec;

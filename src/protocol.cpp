@@ -189,7 +189,9 @@ std::vector<uint8_t> HandshakeMsg::serialize() const {
     write_u32(buf, capabilities);
     uint16_t id_len = static_cast<uint16_t>(std::min(client_id.size(), static_cast<size_t>(0xFFFF)));
     write_u16(buf, id_len);
-    buf.insert(buf.end(), client_id.data(), client_id.data() + id_len);
+    if (id_len > 0) {
+        buf.insert(buf.end(), client_id.data(), client_id.data() + id_len);
+    }
     return buf;
 }
 
@@ -201,7 +203,9 @@ std::optional<HandshakeMsg> HandshakeMsg::deserialize(std::span<const uint8_t> p
     if (!read_u32(cursor, msg.capabilities)) return std::nullopt;
     uint16_t id_len = 0;
     if (!read_u16(cursor, id_len) || cursor.size() < id_len) return std::nullopt;
-    msg.client_id.assign(reinterpret_cast<const char*>(cursor.data()), id_len);
+    if (id_len > 0) {
+        msg.client_id.assign(reinterpret_cast<const char*>(cursor.data()), id_len);
+    }
     return msg;
 }
 
@@ -274,7 +278,7 @@ std::optional<HaveQueryMsg> HaveQueryMsg::deserialize(std::span<const uint8_t> p
     std::span<const uint8_t> cursor = payload;
     uint32_t count = 0;
     if (!read_u32(cursor, count)) return std::nullopt;
-    if (cursor.size() < static_cast<size_t>(count) * Hash256::kSize) return std::nullopt;
+    if (count > cursor.size() / Hash256::kSize) return std::nullopt;
 
     HaveQueryMsg msg;
     msg.hashes.reserve(count);
@@ -320,7 +324,7 @@ std::optional<WantChunksMsg> WantChunksMsg::deserialize(std::span<const uint8_t>
     std::span<const uint8_t> cursor = payload;
     uint32_t count = 0;
     if (!read_u32(cursor, count)) return std::nullopt;
-    if (cursor.size() < static_cast<size_t>(count) * Hash256::kSize) return std::nullopt;
+    if (count > cursor.size() / Hash256::kSize) return std::nullopt;
 
     WantChunksMsg msg;
     msg.hashes.reserve(count);
@@ -364,7 +368,9 @@ std::vector<uint8_t> CompleteMsg::serialize() const {
     write_u32(buf, status);
     uint16_t msg_len = static_cast<uint16_t>(std::min(message.size(), static_cast<size_t>(0xFFFF)));
     write_u16(buf, msg_len);
-    buf.insert(buf.end(), message.data(), message.data() + msg_len);
+    if (msg_len > 0) {
+        buf.insert(buf.end(), message.data(), message.data() + msg_len);
+    }
     return buf;
 }
 
@@ -375,7 +381,9 @@ std::optional<CompleteMsg> CompleteMsg::deserialize(std::span<const uint8_t> pay
     if (!read_u32(cursor, msg.status)) return std::nullopt;
     uint16_t msg_len = 0;
     if (!read_u16(cursor, msg_len) || cursor.size() < msg_len) return std::nullopt;
-    msg.message.assign(reinterpret_cast<const char*>(cursor.data()), msg_len);
+    if (msg_len > 0) {
+        msg.message.assign(reinterpret_cast<const char*>(cursor.data()), msg_len);
+    }
     return msg;
 }
 
@@ -385,7 +393,9 @@ std::vector<uint8_t> ErrorMsg::serialize() const {
     write_u32(buf, code);
     uint16_t msg_len = static_cast<uint16_t>(std::min(message.size(), static_cast<size_t>(0xFFFF)));
     write_u16(buf, msg_len);
-    buf.insert(buf.end(), message.data(), message.data() + msg_len);
+    if (msg_len > 0) {
+        buf.insert(buf.end(), message.data(), message.data() + msg_len);
+    }
     return buf;
 }
 
@@ -396,7 +406,9 @@ std::optional<ErrorMsg> ErrorMsg::deserialize(std::span<const uint8_t> payload) 
     if (!read_u32(cursor, msg.code)) return std::nullopt;
     uint16_t msg_len = 0;
     if (!read_u16(cursor, msg_len) || cursor.size() < msg_len) return std::nullopt;
-    msg.message.assign(reinterpret_cast<const char*>(cursor.data()), msg_len);
+    if (msg_len > 0) {
+        msg.message.assign(reinterpret_cast<const char*>(cursor.data()), msg_len);
+    }
     return msg;
 }
 

@@ -5,6 +5,7 @@
 #include <chrono>
 #include <fstream>
 #include <iostream>
+#include <limits>
 #include <queue>
 #include <system_error>
 #include <unordered_set>
@@ -118,10 +119,18 @@ bool Store::write_chunk(const Hash256& hash, std::span<const uint8_t> data) {
     auto dest = chunk_path(hash);
     std::error_code ec;
     if (std::filesystem::exists(dest, ec)) {
-        // Chunk deduplication: write once
-        return true;
+        if (!options_.verify_on_read) {
+            return true;
+        }
+        // Only deduplicate if the existing chunk on disk is intact; otherwise
+        // heal the corrupted or truncated blob via atomic replacement below.
+        std::vector<uint8_t> existing;
+        if (read_chunk_to(hash, existing)) {
+            return true;
+        }
     }
 
+    init_directories();
     auto temp = make_temp_path();
     {
         std::ofstream file(temp, std::ios::binary | std::ios::trunc);
@@ -139,18 +148,34 @@ bool Store::write_chunk(const Hash256& hash, std::span<const uint8_t> data) {
         }
     }
 
-    std::filesystem::create_directories(dest.parent_path(), ec);
-    std::filesystem::rename(temp, dest, ec);
-    if (ec) {
-        // In case of race where another thread wrote the destination
-        if (std::filesystem::exists(dest, ec)) {
-            std::filesystem::remove(temp, ec);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        ec.clear();
+        std::filesystem::create_directories(dest.parent_path(), ec);
+        ec.clear();
+        std::filesystem::rename(temp, dest, ec);
+        if (!ec) {
             return true;
         }
-        std::filesystem::remove(temp, ec);
-        return false;
+        // On Windows rename fails if dest exists; on POSIX a concurrent GC
+        // might have removed the empty shard directory between create_directories
+        // and rename, so retry once.
+        std::error_code ex_ec;
+        if (std::filesystem::exists(dest, ex_ec)) {
+            if (!options_.verify_on_read) {
+                std::filesystem::remove(temp, ex_ec);
+                return true;
+            }
+            std::vector<uint8_t> existing;
+            if (read_chunk_to(hash, existing)) {
+                std::filesystem::remove(temp, ex_ec);
+                return true;
+            }
+            // Existing file is corrupt and rename failed (e.g., Windows): remove & retry.
+            std::filesystem::remove(dest, ex_ec);
+        }
     }
-    return true;
+    std::filesystem::remove(temp, ec);
+    return false;
 }
 
 std::optional<std::vector<uint8_t>> Store::read_chunk(const Hash256& hash) const {
@@ -169,7 +194,7 @@ bool Store::read_chunk_to(const Hash256& hash, std::vector<uint8_t>& out) const 
     }
 
     uint64_t size = std::filesystem::file_size(path, ec);
-    if (ec) return false;
+    if (ec || size > static_cast<uint64_t>(std::numeric_limits<std::streamsize>::max())) return false;
 
     std::ifstream file(path, std::ios::binary);
     if (!file.is_open()) return false;
@@ -177,7 +202,7 @@ bool Store::read_chunk_to(const Hash256& hash, std::vector<uint8_t>& out) const 
     out.resize(static_cast<size_t>(size));
     if (size > 0) {
         file.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(size));
-        if (!file.good() && !file.eof()) {
+        if (file.gcount() != static_cast<std::streamsize>(size)) {
             out.clear();
             return false;
         }
@@ -202,11 +227,26 @@ bool Store::register_root(const std::string& name, const Hash256& root_hash) {
     std::error_code ec;
     std::filesystem::create_directories(path.parent_path(), ec);
 
-    std::ofstream file(path, std::ios::trunc);
-    if (!file.is_open()) return false;
-
-    file << root_hash.to_hex() << "\n";
-    return file.good();
+    // Stage to a unique temp file and rename atomically so concurrent readers
+    // or GC never observe a half-written or truncated root file.
+    auto temp = make_temp_path();
+    {
+        std::ofstream file(temp, std::ios::binary | std::ios::trunc);
+        if (!file.is_open()) return false;
+        file << root_hash.to_hex() << "\n";
+        file.flush();
+        if (!file.good()) {
+            file.close();
+            std::filesystem::remove(temp, ec);
+            return false;
+        }
+    }
+    std::filesystem::rename(temp, path, ec);
+    if (ec) {
+        std::filesystem::remove(temp, ec);
+        return false;
+    }
+    return true;
 }
 
 bool Store::unregister_root(const std::string& name) {
@@ -310,12 +350,17 @@ GCStats Store::collect_garbage(ReferenceFinder finder) {
     }
 
     std::vector<std::filesystem::path> to_remove;
-    for (const auto& entry : std::filesystem::recursive_directory_iterator(chunks_dir_, ec)) {
-        if (ec) break;
-        if (entry.is_regular_file(ec)) {
+    for (auto it = std::filesystem::recursive_directory_iterator(
+             chunks_dir_, std::filesystem::directory_options::skip_permission_denied, ec);
+         !ec && it != std::filesystem::recursive_directory_iterator();
+         it.increment(ec)) {
+        const auto& entry = *it;
+        std::error_code entry_ec;
+        if (entry.is_regular_file(entry_ec) && !entry_ec) {
             std::string filename = entry.path().filename().string();
             auto h = Hash256::from_hex(filename);
-            uint64_t size = entry.file_size(ec);
+            uint64_t size = entry.file_size(entry_ec);
+            if (entry_ec) continue;
 
             if (h && reachable.find(*h) != reachable.end()) {
                 stats.chunks_kept++;

@@ -1,5 +1,6 @@
 #include <brocas/socket_transport.h>
 
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <mutex>
@@ -254,7 +255,15 @@ bool SocketTransport::send_frame(const Frame& frame) {
     while (total_sent < encoded.size()) {
         const char* p = reinterpret_cast<const char*>(encoded.data() + total_sent);
         int chunk = static_cast<int>(std::min<size_t>(encoded.size() - total_sent, 65536));
-        int n = ::send(fd, p, chunk, 0);
+#if defined(MSG_NOSIGNAL)
+        int flags = MSG_NOSIGNAL;
+#else
+        int flags = 0;
+#endif
+        auto n = ::send(fd, p, chunk, flags);
+#if !defined(_WIN32)
+        if (n < 0 && errno == EINTR) continue;
+#endif
         if (n <= 0) {
             close();
             return false;
@@ -288,14 +297,20 @@ std::optional<Frame> SocketTransport::recv_frame() {
         pollfd pfd{};
         pfd.fd = fd;
         pfd.events = POLLIN;
-        int r = ::poll(&pfd, 1, 10000);
+        int r = 0;
+        do {
+            r = ::poll(&pfd, 1, 10000);
+        } while (r < 0 && errno == EINTR);
 #endif
         if (r <= 0) {
             close();
             return std::nullopt;
         }
 
-        int n = ::recv(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
+        auto n = ::recv(fd, reinterpret_cast<char*>(buffer), sizeof(buffer), 0);
+#if !defined(_WIN32)
+        if (n < 0 && errno == EINTR) continue;
+#endif
         if (n <= 0) {
             close();
             return std::nullopt;
