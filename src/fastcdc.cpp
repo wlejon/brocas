@@ -123,8 +123,8 @@ FastCDCChunker::FastCDCChunker(ChunkOptions options)
     uint32_t bits = logarithm2(options_.avg_size);
     uint32_t norm = options_.normalization;
 
-    size_t idx_s = std::min<size_t>(25, bits + norm);
-    size_t idx_l = (bits >= norm + 6) ? (bits - norm) : 6;
+    size_t idx_s = std::clamp<size_t>(static_cast<size_t>(bits) + norm, 6, 25);
+    size_t idx_l = std::clamp<size_t>((bits >= norm + 6) ? (bits - norm) : 6, 6, 25);
 
     mask_s_ = kFastCDCMasks[idx_s];
     mask_l_ = kFastCDCMasks[idx_l];

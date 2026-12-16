@@ -21,7 +21,7 @@ constexpr socket_t kInvalidSocket = INVALID_SOCKET;
 #include <fcntl.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sys/select.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/types.h>
 #include <unistd.h>
@@ -127,15 +127,20 @@ std::unique_ptr<SocketTransport> SocketTransport::Server::accept_client(int time
 
     socket_t lfd = static_cast<socket_t>(listen_fd_);
 
+#if defined(_WIN32)
     fd_set rfds;
     FD_ZERO(&rfds);
     FD_SET(lfd, &rfds);
-
     timeval tv{};
     tv.tv_sec = timeout_ms / 1000;
     tv.tv_usec = (timeout_ms % 1000) * 1000;
-
-    int r = ::select(static_cast<int>(lfd + 1), &rfds, nullptr, nullptr, (timeout_ms >= 0) ? &tv : nullptr);
+    int r = ::select(0, &rfds, nullptr, nullptr, (timeout_ms >= 0) ? &tv : nullptr);
+#else
+    pollfd pfd{};
+    pfd.fd = lfd;
+    pfd.events = POLLIN;
+    int r = ::poll(&pfd, 1, timeout_ms);
+#endif
     if (r <= 0) {
         return nullptr;
     }
@@ -271,15 +276,20 @@ std::optional<Frame> SocketTransport::recv_frame() {
 
     while (!closed_) {
         // Poll for read with 10s timeout
+#if defined(_WIN32)
         fd_set rfds;
         FD_ZERO(&rfds);
         FD_SET(fd, &rfds);
-
         timeval tv{};
         tv.tv_sec = 10;
         tv.tv_usec = 0;
-
-        int r = ::select(static_cast<int>(fd + 1), &rfds, nullptr, nullptr, &tv);
+        int r = ::select(0, &rfds, nullptr, nullptr, &tv);
+#else
+        pollfd pfd{};
+        pfd.fd = fd;
+        pfd.events = POLLIN;
+        int r = ::poll(&pfd, 1, 10000);
+#endif
         if (r <= 0) {
             close();
             return std::nullopt;

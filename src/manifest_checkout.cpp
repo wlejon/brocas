@@ -3,6 +3,11 @@
 #include <chrono>
 #include <fstream>
 #include <system_error>
+#include <unordered_set>
+#if !defined(_WIN32)
+#include <fcntl.h>
+#include <unistd.h>
+#endif
 
 namespace bro::cas {
 
@@ -48,12 +53,71 @@ bool is_valid_entry_name(std::string_view name) {
     return true;
 }
 
-} // namespace
+bool is_safe_symlink_target(const std::filesystem::path& root_dir,
+                            const std::filesystem::path& link_dir,
+                            const std::string& target) {
+    if (target.empty()) return false;
+    std::filesystem::path tp(target);
+    if (tp.is_absolute()) return false;
+    std::error_code ec;
+    auto norm_root = std::filesystem::weakly_canonical(root_dir, ec);
+    if (ec) norm_root = root_dir.lexically_normal();
+    auto norm_dest = (link_dir / tp).lexically_normal();
+    auto rel = norm_dest.lexically_relative(norm_root);
+    if (rel.empty()) return true;
+    auto first = *rel.begin();
+    return first != "..";
+}
 
-CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
-                                 const std::filesystem::path& target_dir,
-                                 CheckoutOptions options) {
-    if (root_hash.is_zero()) {
+bool write_file_nofollow(const std::filesystem::path& dest,
+                         const std::vector<std::span<const uint8_t>>& parts) {
+#if !defined(_WIN32)
+    int fd = ::open(dest.c_str(), O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0644);
+    if (fd < 0) return false;
+    for (auto part : parts) {
+        size_t written = 0;
+        while (written < part.size()) {
+            ssize_t n = ::write(fd, part.data() + written, part.size() - written);
+            if (n <= 0) {
+                ::close(fd);
+                std::error_code ec;
+                std::filesystem::remove(dest, ec);
+                return false;
+            }
+            written += static_cast<size_t>(n);
+        }
+    }
+    return ::close(fd) == 0;
+#else
+    std::error_code ec;
+    auto st = std::filesystem::symlink_status(dest, ec);
+    if (!ec && std::filesystem::is_symlink(st)) return false;
+    std::ofstream f(dest, std::ios::binary | std::ios::trunc);
+    if (!f.is_open()) return false;
+    for (auto part : parts) {
+        if (!part.empty()) {
+            f.write(reinterpret_cast<const char*>(part.data()),
+                    static_cast<std::streamsize>(part.size()));
+        }
+    }
+    f.flush();
+    if (!f.good()) {
+        f.close();
+        std::filesystem::remove(dest, ec);
+        return false;
+    }
+    f.close();
+    return true;
+#endif
+}
+
+constexpr int kMaxCheckoutDepth = 128;
+
+CheckoutStats checkout_directory_impl(const Store& store, const Hash256& root_hash,
+                                      const std::filesystem::path& checkout_root,
+                                      const std::filesystem::path& target_dir,
+                                      CheckoutOptions options, int depth) {
+    if (depth > kMaxCheckoutDepth || root_hash.is_zero()) {
         return CheckoutStats::failure();
     }
 
@@ -69,25 +133,36 @@ CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
 
     CheckoutStats stats;
     std::error_code ec;
+    auto target_st = std::filesystem::symlink_status(target_dir, ec);
+    if (!ec && std::filesystem::is_symlink(target_st)) {
+        return CheckoutStats::failure();
+    }
     std::filesystem::create_directories(target_dir, ec);
     if (ec) {
         return CheckoutStats::failure();
     }
 
+    std::unordered_set<std::string> seen_names;
     for (const auto& entry : manifest->entries) {
-        if (!is_valid_entry_name(entry.name)) {
+        if (!is_valid_entry_name(entry.name) || !seen_names.insert(entry.name).second) {
             return CheckoutStats::failure();
         }
         auto dest = target_dir / entry.name;
+        auto existing_st = std::filesystem::symlink_status(dest, ec);
+        const bool exists_as_symlink = !ec && std::filesystem::is_symlink(existing_st);
 
         if (entry.kind == EntryKind::Directory) {
+            if (exists_as_symlink) {
+                return CheckoutStats::failure();
+            }
             std::filesystem::create_directories(dest, ec);
             if (ec) {
                 return CheckoutStats::failure();
             }
             stats.dirs_created++;
 
-            CheckoutStats sub_stats = checkout_directory(store, entry.hash, dest, options);
+            CheckoutStats sub_stats =
+                checkout_directory_impl(store, entry.hash, checkout_root, dest, options, depth + 1);
             if (!sub_stats) {
                 return CheckoutStats::failure();
             }
@@ -103,25 +178,18 @@ CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
                 restore_file_mtime(dest, entry.mtime);
             }
         } else if (entry.kind == EntryKind::Regular) {
+            if (exists_as_symlink) {
+                return CheckoutStats::failure();
+            }
             auto chunk_data = store.read_chunk(entry.hash);
             if (!chunk_data) {
                 return CheckoutStats::failure();
             }
-            std::ofstream f(dest, std::ios::binary | std::ios::trunc);
-            if (!f.is_open()) {
+            std::vector<std::span<const uint8_t>> parts;
+            if (!chunk_data->empty()) parts.emplace_back(chunk_data->data(), chunk_data->size());
+            if (!write_file_nofollow(dest, parts)) {
                 return CheckoutStats::failure();
             }
-            if (!chunk_data->empty()) {
-                f.write(reinterpret_cast<const char*>(chunk_data->data()),
-                        static_cast<std::streamsize>(chunk_data->size()));
-            }
-            f.flush();
-            if (!f.good()) {
-                f.close();
-                std::filesystem::remove(dest, ec);
-                return CheckoutStats::failure();
-            }
-            f.close();
 
             stats.files_created++;
             stats.total_bytes += entry.size;
@@ -133,6 +201,9 @@ CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
                 restore_file_mtime(dest, entry.mtime);
             }
         } else if (entry.kind == EntryKind::MultiChunkRegular) {
+            if (exists_as_symlink) {
+                return CheckoutStats::failure();
+            }
             auto fm_data = store.read_chunk(entry.hash);
             if (!fm_data) {
                 return CheckoutStats::failure();
@@ -141,29 +212,23 @@ CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
             if (!fm) {
                 return CheckoutStats::failure();
             }
-            std::ofstream f(dest, std::ios::binary | std::ios::trunc);
-            if (!f.is_open()) {
-                return CheckoutStats::failure();
-            }
+            std::vector<std::vector<uint8_t>> owned_chunks;
+            owned_chunks.reserve(fm->chunks.size());
+            std::vector<std::span<const uint8_t>> parts;
+            parts.reserve(fm->chunks.size());
             for (const auto& chunk : fm->chunks) {
                 auto chunk_data = store.read_chunk(chunk.hash);
                 if (!chunk_data) {
-                    f.close();
-                    std::filesystem::remove(dest, ec);
                     return CheckoutStats::failure();
                 }
-                if (!chunk_data->empty()) {
-                    f.write(reinterpret_cast<const char*>(chunk_data->data()),
-                            static_cast<std::streamsize>(chunk_data->size()));
+                owned_chunks.push_back(std::move(*chunk_data));
+                if (!owned_chunks.back().empty()) {
+                    parts.emplace_back(owned_chunks.back().data(), owned_chunks.back().size());
                 }
             }
-            f.flush();
-            if (!f.good()) {
-                f.close();
-                std::filesystem::remove(dest, ec);
+            if (!write_file_nofollow(dest, parts)) {
                 return CheckoutStats::failure();
             }
-            f.close();
 
             stats.files_created++;
             stats.total_bytes += entry.size;
@@ -176,7 +241,7 @@ CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
             }
         } else if (entry.kind == EntryKind::Symlink) {
             if (options.restore_symlinks) {
-                if (entry.symlink_target.empty()) {
+                if (!is_safe_symlink_target(checkout_root, target_dir, entry.symlink_target)) {
                     return CheckoutStats::failure();
                 }
                 std::filesystem::remove(dest, ec);
@@ -190,6 +255,17 @@ CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
     }
 
     return stats;
+}
+
+} // namespace
+
+CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
+                                 const std::filesystem::path& target_dir,
+                                 CheckoutOptions options) {
+    std::error_code ec;
+    auto abs_root = std::filesystem::weakly_canonical(target_dir, ec);
+    if (ec) abs_root = std::filesystem::absolute(target_dir, ec).lexically_normal();
+    return checkout_directory_impl(store, root_hash, abs_root, target_dir, options, 0);
 }
 
 } // namespace bro::cas

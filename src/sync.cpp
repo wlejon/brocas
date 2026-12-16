@@ -250,7 +250,9 @@ bool SyncReceiver::sync_manifest(ITransport& transport, const Hash256& root_hash
                 return false;
             }
 
-            store_.write_chunk(curr, resp->data);
+            if (!store_.write_chunk(curr, resp->data)) {
+                return false;
+            }
             if (stats) {
                 stats->manifests_transferred++;
                 stats->bytes_transferred += resp->data.size();
@@ -296,7 +298,8 @@ bool SyncReceiver::sync_manifest(ITransport& transport, const Hash256& root_hash
         return false;
     }
 
-    // Step 5: Receive chunks until Complete
+    // Step 5: Receive only requested chunks until Complete
+    std::unordered_set<Hash256> wanted(missing_chunks.begin(), missing_chunks.end());
     while (true) {
         auto chunk_frame = transport.recv_frame();
         if (!chunk_frame) {
@@ -321,12 +324,19 @@ bool SyncReceiver::sync_manifest(ITransport& transport, const Hash256& root_hash
             return false;
         }
 
+        // Reject unrequested or duplicate chunks to prevent disk exhaustion
+        if (wanted.erase(cmsg->hash) == 0) {
+            return false;
+        }
+
         // Verify hash
         if (Hasher::hash(cmsg->data) != cmsg->hash) {
             return false;
         }
 
-        store_.write_chunk(cmsg->hash, cmsg->data);
+        if (!store_.write_chunk(cmsg->hash, cmsg->data)) {
+            return false;
+        }
         if (stats) {
             stats->chunks_received++;
             stats->bytes_transferred += cmsg->data.size();
