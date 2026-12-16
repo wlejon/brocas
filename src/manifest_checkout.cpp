@@ -59,12 +59,13 @@ bool is_safe_symlink_target(const std::filesystem::path& root_dir,
     if (target.empty()) return false;
     std::filesystem::path tp(target);
     if (tp.is_absolute()) return false;
-    std::error_code ec;
-    auto norm_root = std::filesystem::weakly_canonical(root_dir, ec);
-    if (ec) norm_root = root_dir.lexically_normal();
+    // Both paths are lexical and built from the same absolute root, so no link
+    // in the root (macOS's /var -> /private/var) or Windows short name makes
+    // an in-tree target look outside it. The directories under the root were
+    // made by this checkout, which refuses to descend through a symlink.
     auto norm_dest = (link_dir / tp).lexically_normal();
-    auto rel = norm_dest.lexically_relative(norm_root);
-    if (rel.empty()) return true;
+    auto rel = norm_dest.lexically_relative(root_dir.lexically_normal());
+    if (rel.empty()) return false;  // not relatable (another drive or root)
     auto first = *rel.begin();
     return first != "..";
 }
@@ -263,9 +264,10 @@ CheckoutStats checkout_directory(const Store& store, const Hash256& root_hash,
                                  const std::filesystem::path& target_dir,
                                  CheckoutOptions options) {
     std::error_code ec;
-    auto abs_root = std::filesystem::weakly_canonical(target_dir, ec);
-    if (ec) abs_root = std::filesystem::absolute(target_dir, ec).lexically_normal();
-    return checkout_directory_impl(store, root_hash, abs_root, target_dir, options, 0);
+    auto abs_root = std::filesystem::absolute(target_dir, ec).lexically_normal();
+    if (ec) abs_root = target_dir.lexically_normal();
+    if (!abs_root.has_filename()) abs_root = abs_root.parent_path();  // a trailing separator
+    return checkout_directory_impl(store, root_hash, abs_root, abs_root, options, 0);
 }
 
 } // namespace bro::cas
