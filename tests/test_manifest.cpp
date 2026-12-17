@@ -246,11 +246,40 @@ void test_checkout_validation_and_missing_chunks() {
     }
 }
 
+// Two links each inside the tree on their own can chain out of it: sub/up -> ..
+// is the root, and x -> sub/up/.. is then the root's parent. A target may only
+// go up first and then down by names, so x is refused; sub/up, and links that
+// go up and then down (sub/sib -> ../a.txt), still check out.
+void test_checkout_refuses_chained_symlink_escape() {
+    ScopedTempDir src("test_chain_src");
+    ScopedTempDir dst("test_chain_dst");
+    ScopedTempDir store_dir("test_chain_store");
+    Store store(store_dir.path());
+
+    src.create_file("a.txt", "a");
+    src.create_file("sub/keep.txt", "k");
+    std::filesystem::create_symlink("..", src.path() / "sub" / "up");
+    std::filesystem::create_symlink("../a.txt", src.path() / "sub" / "sib");
+    Hash256 good = ingest_directory(store, src.path());
+    auto ok = checkout_directory(store, good, dst.path() / "good");
+    TEST_CHECK_TRUE(ok.has_value());
+    TEST_CHECK_TRUE(std::filesystem::is_symlink(dst.path() / "good" / "sub" / "up"));
+    TEST_CHECK_TRUE(std::filesystem::is_symlink(dst.path() / "good" / "sub" / "sib"));
+
+    std::filesystem::create_symlink("sub/up/..", src.path() / "x");
+    Hash256 bad = ingest_directory(store, src.path());
+    auto refused = checkout_directory(store, bad, dst.path() / "bad");
+    TEST_CHECK_FALSE(refused.has_value());
+    std::error_code ec;
+    TEST_CHECK_FALSE(std::filesystem::is_symlink(dst.path() / "bad" / "x", ec));
+}
+
 int main() {
     test_manifest_round_trip();
     test_manifest_diff_and_deduplication();
     test_manifest_diff_recursive_dirs_and_symlinks();
     test_checkout_validation_and_missing_chunks();
+    test_checkout_refuses_chained_symlink_escape();
     std::cout << "All manifest tests passed!" << std::endl;
     return 0;
 }

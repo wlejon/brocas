@@ -61,7 +61,22 @@ bool is_safe_symlink_target(const std::filesystem::path& root_dir,
                             const std::string& target) {
     if (target.empty()) return false;
     std::filesystem::path tp(target);
-    if (tp.is_absolute()) return false;
+    if (tp.is_absolute() || tp.has_root_name() || tp.has_root_directory()) return false;
+    // `..` only as a leading run, then names going down: checked one link at a
+    // time, `sub/up -> ..` and `x -> sub/up/..` each look inside the tree, but
+    // x resolves through sub/up to the root and then above it. With `..` only
+    // first, a target goes up (lexically checked below, from a directory this
+    // checkout made) and then down through names, each of which is a real
+    // directory or a link that, by the same rule, resolves inside the tree; so
+    // no order of entries chains out of it.
+    bool descended = false;
+    for (const auto& comp : tp) {
+        if (comp == "..") {
+            if (descended) return false;
+        } else if (!comp.empty() && comp != ".") {
+            descended = true;
+        }
+    }
     // Both paths are lexical and built from the same absolute root, so no link
     // in the root (macOS's /var -> /private/var) or Windows short name makes
     // an in-tree target look outside it. The directories under the root were
