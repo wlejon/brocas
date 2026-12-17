@@ -8,6 +8,7 @@
 #include <limits>
 #include <queue>
 #include <system_error>
+#include <thread>
 #include <unordered_set>
 
 namespace bro::cas {
@@ -241,12 +242,18 @@ bool Store::register_root(const std::string& name, const Hash256& root_hash) {
             return false;
         }
     }
-    std::filesystem::rename(temp, path, ec);
-    if (ec) {
-        std::filesystem::remove(temp, ec);
-        return false;
+    // On Windows the replace fails while a reader has the root open (no
+    // FILE_SHARE_DELETE on an ifstream): a reader holds it for a moment, so
+    // try again for a while before giving up. POSIX replaces at once.
+    for (int attempt = 0;; ++attempt) {
+        ec.clear();
+        std::filesystem::rename(temp, path, ec);
+        if (!ec) return true;
+        if (attempt >= 200) break;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
     }
-    return true;
+    std::filesystem::remove(temp, ec);
+    return false;
 }
 
 bool Store::unregister_root(const std::string& name) {
@@ -259,12 +266,20 @@ bool Store::unregister_root(const std::string& name) {
 std::optional<Hash256> Store::get_root(const std::string& name) const {
     if (!is_valid_root_name(name)) return std::nullopt;
     auto path = roots_dir_ / name;
-    std::ifstream file(path);
-    if (!file.is_open()) return std::nullopt;
-
-    std::string hex;
-    file >> hex;
-    return Hash256::from_hex(hex);
+    // On Windows the open fails for a moment while register_root replaces
+    // the file (a sharing violation): a root that is there is read again.
+    for (int attempt = 0;; ++attempt) {
+        std::ifstream file(path);
+        if (file.is_open()) {
+            std::string hex;
+            file >> hex;
+            return Hash256::from_hex(hex);
+        }
+        std::error_code ec;
+        const bool there = std::filesystem::exists(path, ec);
+        if ((!there && !ec) || attempt >= 200) return std::nullopt;
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
 }
 
 std::vector<std::pair<std::string, Hash256>> Store::list_roots() const {
